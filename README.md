@@ -12,6 +12,10 @@ FlexiTac is an open-source, scalable tactile sensing platform designed to make t
 To build the tactile sensors, follow the hardware assembly tutorial below:
 [**Hardware Assembly Tutorial**](https://docs.google.com/document/d/1bvz6AL7BUkhj4Dj7n9DFXTjnGIX4-ziN8-smiCKpVZU/edit?usp=sharing)
 
+> [!NOTE]
+> This branch runs on **Isaac Sim 6.2** and **Isaac Lab 3.0**. The previous version, for Isaac Sim 5.1 and
+> Isaac Lab 2.3, is on the [`isaacsim-5.1`](https://github.com/binghao-huang/FlexiTac-IsaacSim-Simulation/tree/isaacsim-5.1) branch.
+
 
 ## Overview of This Repo
 
@@ -20,79 +24,62 @@ This repository contains tools for running FlexiTac in IsaacSim, including:
 - **trajectory replay with tactile visualization**
 - **a browser-based Viser interface for interactive control**
 
+It is an [Isaac Lab](https://github.com/isaac-sim/IsaacLab) 3.0 tree with two additions: a FlexiTac tactile sensor
+(`source/isaaclab/isaaclab/sensors/warp_sdf_tactile`) and an ALOHA environment whose four fingers each carry a 12 × 32
+FlexiTac pad (`Isaacsim_tactile_env`).
+
 
 ![Demo](isaacsim.gif)
 
 ## 🛠️ Installation
 
-### 1. Install Isaac Sim
-Skip this step if Isaac Sim is already installed.
+**You need:** Linux x86_64 (Ubuntu 22.04 or newer), an NVIDIA RTX GPU, and an NVIDIA driver 580.65 or newer (the
+CUDA 13 build of PyTorch requires it). Isaac Sim, PyTorch and Isaac Lab take about 30 GB of disk.
 
-Follow the official NVIDIA documentation:  
-[Isaac Sim Installation Guide](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/quick-install.html)
-
-Download Isaac Sim 5.1.0 or later:  
-   [Isaac Sim 5.1.0 Linux Download](https://downloads.isaacsim.nvidia.com/isaac-sim-standalone-5.1.0-linux-x86_64.zip)
-
-Extract the downloaded archive into an `isaac-sim` directory.
-On Linux, run:
-
-```bash
-./post_install.sh
-./isaac-sim.selector.sh
-```
-
-### 2. Clone this repository
+### 1. Clone this repository
 
 ```bash
 git clone https://github.com/binghao-huang/FlexiTac-IsaacSim-Simulation.git
 cd FlexiTac-IsaacSim-Simulation
 ```
 
-### 3. Install IsaacLab and dependencies
+### 2. Create a Python 3.12 environment
 
-Set up IsaacLab by following the official installation guide:  
-[IsaacLab pip installation guide](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/pip_installation.html)
-
-Create and activate a conda environment:
+With [uv](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
-conda create -n tactile_isaaclab python=3.11
-conda activate tactile_isaaclab
+uv venv --python 3.12 --seed env_isaaclab
+source env_isaaclab/bin/activate
 ```
 
-Install Isaac Sim pip packages:
+Or with conda: `conda create -n tactile_isaaclab python=3.12 && conda activate tactile_isaaclab`, then use `pip`
+wherever the commands below say `uv pip`.
+
+### 3. Install Isaac Sim 6.2 and PyTorch
 
 ```bash
-pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+uv pip install "isaacsim[all,extscache]==6.2.0" --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match
+uv pip install -U torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
-Install a CUDA-enabled PyTorch build that matches your system architecture:
+The first launch asks you to accept the NVIDIA Omniverse EULA. To run without a prompt, set
+`export OMNI_KIT_ACCEPT_EULA=YES`.
+
+### 4. Install Isaac Lab (this repository)
 
 ```bash
-pip install -U torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
+sudo apt install cmake build-essential
+./isaaclab.sh -i core               # Isaac Lab's core packages, including the FlexiTac sensor
+./isaaclab.sh -i 'visualizer[kit]'  # the Isaac Sim window, for the replay viewer
 ```
 
-Verifying the Isaac Sim installation:
+`./isaaclab.sh -i` with no value also installs Isaac Lab's optional XR teleoperation package, which this repository
+does not use and which may fail to build; `core` skips it.
+
+### 5. Install the viewer dependencies
 
 ```bash
-isaacsim
-```
-
-Run the install command that iterates over all the extensions in source directory and installs them using pip (with --editable flag):
-
-```bash
-cd ~/FlexiTac-IsaacSim-Simulation
-./isaaclab.sh --install # or "./isaaclab.sh -i"
-```
-
-
-Install additional dependencies:
-
-```bash
-pip uninstall -y opencv-python-headless
-pip install opencv-python==4.11.0.86
-pip install viser
+uv pip install viser opencv-python
 ```
 
 ## 🖥️ Replay a Recorded Trajectory
@@ -107,6 +94,9 @@ Launch the tactile replay viewer with a saved dataset episode:
     --replay_key joint_states \
     --steps_per_frame 3
 ```
+
+This opens the Isaac Sim window and a window with the four tactile heatmaps. Add `--headless` to run without the
+Isaac Sim window.
 
 ## 🦾 Launch the Interactive Web Interface
 
@@ -125,6 +115,21 @@ http://localhost:8080
 ```
 
 ![Demo](web_demo.gif)
+
+## 🔄 Changes from the Isaac Sim 5.1 version
+
+- **Base:** Isaac Lab 3.0 on Isaac Sim 6.2, Python 3.12 and PyTorch 2.11 (CUDA 13). `isaaclab.sh` still works; Isaac
+  Lab marks it deprecated in favor of `uv run isaaclab`.
+- **Quaternions are xyzw**, as everywhere in Isaac Lab 3.0. This includes `AlohaTactileEnvCfg.patch_offset_quat` and
+  the quaternions of `WarpSdfTactileSensorCfg`. Recorded `plug_pose` and `socket_pose` keep their wxyz order, so new
+  recordings match old ones.
+- **Names:** Isaac Sim 6's URDF importer would encode names containing `/` (such as `left/waist`). The environment
+  imports a copy of the robot URDF with `_` instead, so joints and links keep their names (`left_waist`, ...).
+- **Looks:** the new importer reads the plug's and socket's mesh materials, so they show their own colors.
+- **Camera:** `AlohaTactileEnvCfg.camera_data_types` selects what the camera records; add `"distance_to_image_plane"`
+  for a depth image in `obs["depth"]`. `camera_focal_length` sets the lens.
+- **Command line:** `--headless` and `--enable_cameras` work as before. Isaac Lab 3.0's own launcher flags, such as
+  `--viz kit` or `--device`, are available too.
 
 
 # Acknowledgements

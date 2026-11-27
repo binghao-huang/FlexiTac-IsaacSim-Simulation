@@ -36,13 +36,13 @@ class WarpSdfTactileSensorCfg(SensorBaseCfg):
     # Optional patch pose in body frame
     patch_offset_pos_b: tuple[float, float, float] = (0.0, 0.0, 0.0)
     # Quaternion is wxyz.
-    patch_offset_quat_b: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    patch_offset_quat_b: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
     patch_offset_pos_b_per_elastomer: list[tuple[float, float, float]] | None = None
     patch_offset_quat_b_per_elastomer: list[tuple[float, float, float, float]] | None = None
 
     # Analytic target SDF: oriented box in world frame
     box_pos_w: tuple[float, float, float] = (0.6, 0.0, 0.55)
-    box_quat_w: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    box_quat_w: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
     box_half_extents: tuple[float, float, float] = (0.04, 0.04, 0.04)
 
     # If `target_mesh_prim_path` is provided, the sensor will query distance to the mesh surface using Warp.

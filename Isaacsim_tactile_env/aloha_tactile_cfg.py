@@ -46,6 +46,7 @@ class AlohaTactileEnvCfg:
     plug_collider_type: str = "convex_decomposition"
     socket_collider_type: str = "convex_decomposition"
     force_objects_urdf_conversion: bool = True
+    # (x, y, z, qx, qy, qz, qw): quaternions are xyzw, as everywhere in Isaac Lab 3.0
     plug_default_pose = (0.0, +0.05, +0.003, 0.0, 0.0, +1.0, 0.0)
     socket_default_pose = (0.0, -0.05, +0.003, 0.0, 0.0, +1.0, 0.0)
 
@@ -56,7 +57,7 @@ class AlohaTactileEnvCfg:
     normal_axis: int = 0
     normal_offset: float = 0.0036
     patch_offset_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    patch_offset_quat: tuple[float, float, float, float] = (0.7071068, 0.0, 0.0, -0.7071068)
+    patch_offset_quat: tuple[float, float, float, float] = (0.0, 0.0, -0.7071068, 0.7071068)  # xyzw
     stiffness: float = 5_000.0
     max_force: float = 10.0
     mesh_max_dist: float = 0.20
@@ -74,6 +75,9 @@ class AlohaTactileEnvCfg:
     camera_prim_path: str = "/World/Camera"
     camera_eye: tuple[float, float, float] = (-0.9, 0.0, 0.4)
     camera_target: tuple[float, float, float] = (0.0, 0.0, 0.1)
+    # what the camera records: "rgb", plus e.g. "distance_to_image_plane" for depth
+    camera_data_types: tuple[str, ...] = ("rgb",)
+    camera_focal_length: float = 24.0  # mm, with a 20.955 mm horizontal aperture
     save_renders: bool = False
     render_output_dir: str = ""
 

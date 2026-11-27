@@ -18,8 +18,14 @@ parser = argparse.ArgumentParser(description="ALOHA bimanual drag control and vi
 parser.add_argument("--port", type=int, default=8080, help="Viser server port")
 parser.add_argument("--save_dir", type=str, default="", help="Directory for saved trajectory .npz files")
 parser.add_argument("--slow_interval", type=int, default=8, help="UI refresh interval for expensive updates")
+parser.add_argument("--headless", action="store_true", help="Run without the Isaac Sim window")
+parser.add_argument("--enable_cameras", action="store_true", help="Render the scene camera (RGB)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+# Isaac Lab 3.0 runs headless unless a visualizer is named; keep the Isaac Sim window as the default
+if not args.headless and not getattr(args, "visualizer", None):
+    args.visualizer = "kit"
+args.enable_cameras = True  # the web page shows the camera
 
 app_launcher = AppLauncher(args)
 simulation_app = app_launcher.app
@@ -34,7 +40,8 @@ def patch_env_spawn_objects_for_socket_articulation_fix():
     """Spawn plug/socket normally, but disable articulation roots on converted object USDs when possible."""
 
     def _spawn_plug_socket_fixed(self, cfg, sim_utils, RigidObject, RigidObjectCfg):
-        from utils.utils import _xyzw_to_wxyz
+        from aloha_tactile_env import _COLLISION_TYPES
+        from utils.utlis_misc import _clear_previous_conversion
 
         plug_obj = None
         socket_obj = None
@@ -58,7 +65,8 @@ def patch_env_spawn_objects_for_socket_articulation_fix():
                 link_density=1000.0,
                 usd_dir=objs_out_dir,
                 force_usd_conversion=getattr(cfg, "force_objects_urdf_conversion", False),
-                collider_type=collider_type,
+                collision_from_visuals=True,  # see aloha_tactile_env: keeps the convex decomposition
+                collision_type=_COLLISION_TYPES.get(collider_type, collider_type),
                 activate_contact_sensors=False,
             )
             spawn_cfg = sim_utils.UrdfFileCfg(**spawn_kwargs)
@@ -91,7 +99,9 @@ def patch_env_spawn_objects_for_socket_articulation_fix():
             if not os.path.isfile(urdf_path):
                 return None
             pos = tuple(float(v) for v in pose[:3])
-            rot = _xyzw_to_wxyz(pose[3:7])
+            rot = tuple(float(v) for v in pose[3:7])  # xyzw, as Isaac Lab 3.0 expects
+            if getattr(cfg, "force_objects_urdf_conversion", False):
+                _clear_previous_conversion(objs_out_dir, os.path.splitext(os.path.basename(urdf_path))[0])
             return RigidObject(RigidObjectCfg(
                 prim_path=prim_path,
                 spawn=_make_spawn_cfg(urdf_path, fix_base, collider_type),
@@ -662,21 +672,24 @@ def upgrade_ik_to_pose_mode(ik_ctrl):
 def compute_pose(ik_ctrl, target_pos, target_quat, gripper):
     from aloha_ik_controller import GRIPPER_CLOSED, GRIPPER_OPEN
 
+    from aloha_tactile_env import _torch
+
     target_pos = np.asarray(target_pos, dtype=np.float32).reshape(3)
-    target_quat = np.asarray(target_quat, dtype=np.float32).reshape(4)
+    w, x, y, z = np.asarray(target_quat, dtype=np.float32).reshape(4)  # Viser gives wxyz
+    target_quat = np.array([x, y, z, w], dtype=np.float32)              # Isaac Lab 3.0 wants xyzw
 
     command = np.concatenate([target_pos, target_quat])
     command_t = torch.tensor(command, dtype=torch.float32, device=ik_ctrl._device).unsqueeze(0)
 
-    ee_pos_w = ik_ctrl._robot.data.body_pos_w[:, ik_ctrl._ee_body_idx]
-    ee_quat_w = ik_ctrl._robot.data.body_quat_w[:, ik_ctrl._ee_body_idx]
-    current_arm_pos = ik_ctrl._robot.data.joint_pos[:, ik_ctrl._arm_joint_ids]
-    jacobian = ik_ctrl._robot.root_physx_view.get_jacobians()[:, ik_ctrl._jacobi_body_idx, :, ik_ctrl._jacobi_joint_ids]
+    ee_pos_w = _torch(ik_ctrl._robot.data.body_pos_w)[:, ik_ctrl._ee_body_idx]
+    ee_quat_w = _torch(ik_ctrl._robot.data.body_quat_w)[:, ik_ctrl._ee_body_idx]
+    current_arm_pos = _torch(ik_ctrl._robot.data.joint_pos)[:, ik_ctrl._arm_joint_ids]
+    jacobian = _torch(ik_ctrl._robot.root_view.get_jacobians())[:, ik_ctrl._jacobi_body_idx, :, ik_ctrl._jacobi_joint_ids]
 
     ik_ctrl._ik_controller.set_command(command=command_t)
     joint_pos_des = ik_ctrl._ik_controller.compute(ee_pos_w, ee_quat_w, jacobian, current_arm_pos)
 
-    all_joint_pos = ik_ctrl._robot.data.joint_pos[0, ik_ctrl._dataset_joint_ids].clone()
+    all_joint_pos = _torch(ik_ctrl._robot.data.joint_pos)[0, ik_ctrl._dataset_joint_ids].clone()
     action = all_joint_pos.detach().cpu().numpy().astype(np.float32)
 
     for i, arm_jid in enumerate(ik_ctrl._arm_joint_ids):
@@ -705,12 +718,6 @@ def main():
         enable_camera=True,
     )
 
-    if not cfg.headless:
-        try:
-            from isaacsim.core.utils.viewports import set_camera_view
-            set_camera_view(list(cfg.camera_eye), list(cfg.camera_target))
-        except Exception as e:
-            print(f"[WARN] Failed to set viewport camera view: {e}", flush=True)
 
     server, handles = create_viser_server(port, cfg)
 

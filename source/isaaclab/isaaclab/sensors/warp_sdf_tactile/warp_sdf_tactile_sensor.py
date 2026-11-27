@@ -98,13 +98,22 @@ def mesh_distance_kernel(
         dist_out[tid] = max_dist
 
 
+def _torch(x):
+    """Sensor data in Isaac Lab 3.0 is a ProxyArray (or a warp array); give the torch view."""
+    if hasattr(x, "torch"):
+        return x.torch
+    if isinstance(x, wp.array):
+        return wp.to_torch(x)
+    return x
+
+
 @wp.func
 def _quat_rotate_inv(q: wp.vec4, v: wp.vec3) -> wp.vec3:
-    # q is (w, x, y, z). Compute inverse rotation by using conjugate.
-    qw = q[0]
-    qx = q[1]
-    qy = q[2]
-    qz = q[3]
+    # q is (x, y, z, w), Isaac Lab 3.0's convention. Compute inverse rotation by using conjugate.
+    qx = q[0]
+    qy = q[1]
+    qz = q[2]
+    qw = q[3]
     # conjugate
     cx = -qx
     cy = -qy
@@ -160,6 +169,7 @@ class WarpSdfTactileSensor(SensorBase):
     without relying on PhysX contact forces.
 
     Output tensors match the VT-refine contract: `tactile_points_w` with [x,y,z,fn].
+    Quaternions (configs, poses) are (x, y, z, w), as everywhere in Isaac Lab 3.0.
     """
 
     def __init__(self, cfg):
@@ -275,12 +285,15 @@ class WarpSdfTactileSensor(SensorBase):
             except (ValueError, RuntimeError):
                 pass
 
-    def reset(self, env_ids: Sequence[int] | None = None):
-        super().reset(env_ids)
+    def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None):
+        super().reset(env_ids, env_mask)
         for s in self._pose_sensors:
-            s.reset(env_ids)
+            s.reset(env_ids, env_mask)
 
-        resolved_env_ids = slice(None) if env_ids is None else env_ids
+        if env_mask is not None:
+            resolved_env_ids = torch.nonzero(wp.to_torch(env_mask)).squeeze(-1)
+        else:
+            resolved_env_ids = slice(None) if env_ids is None else env_ids
         if self._data.tactile_points_w is not None:
             self._data.tactile_points_w[resolved_env_ids] = 0.0
         if self._data.tactile_points_w_per_sensor is not None:
@@ -398,7 +411,9 @@ class WarpSdfTactileSensor(SensorBase):
 
 
 
-    def _update_buffers_impl(self, env_ids: Sequence[int]):
+    def _update_buffers_impl(self, env_mask: wp.array):
+        # Isaac Lab 3.0 passes a boolean mask of the environments to update
+        env_ids = torch.nonzero(wp.to_torch(env_mask)).squeeze(-1)
         assert self._points_local_per_sensor is not None
         assert self._data.tactile_points_w_per_sensor is not None
         assert self._data.tactile_points_w is not None
@@ -431,18 +446,18 @@ class WarpSdfTactileSensor(SensorBase):
                 sdf_per_sensor.append(torch.full((num_envs, self._num_points), float("inf"), device=self._device))
                 continue
 
-            if s.num_bodies != 1:
+            if s.num_sensors != 1:
                 raise RuntimeError(
                     "WarpSdfTactileSensor expects one rigid body per elastomer prim path. "
-                    f"Got {s.num_bodies} bodies for prim_path='{s.cfg.prim_path}'."
+                    f"Got {s.num_sensors} bodies for prim_path='{s.cfg.prim_path}'."
                 )
 
             sd = s.data
             assert sd.pos_w is not None
             assert sd.quat_w is not None
 
-            pos_w = sd.pos_w[env_ids, 0]  # (E, 3)
-            quat_w = sd.quat_w[env_ids, 0]  # (E, 4)
+            pos_w = _torch(sd.pos_w)[env_ids, 0]  # (E, 3)
+            quat_w = _torch(sd.quat_w)[env_ids, 0]  # (E, 4), xyzw
 
             points_local = self._points_local_per_sensor[sensor_idx].unsqueeze(0).expand(num_envs, -1, -1)
             quat = quat_w.unsqueeze(1).expand(-1, self._num_points, -1)
@@ -609,8 +624,8 @@ class WarpSdfTactileSensor(SensorBase):
                         if sd.pos_w is None or sd.quat_w is None:
                             continue
 
-                        body_pos_w = sd.pos_w[debug_env_id, 0]
-                        body_quat_w = sd.quat_w[debug_env_id, 0]
+                        body_pos_w = _torch(sd.pos_w)[debug_env_id, 0]
+                        body_quat_w = _torch(sd.quat_w)[debug_env_id, 0]
 
                         # patch orientation in world
                         patch_quat_w = quat_mul(body_quat_w.unsqueeze(0), patch_quat_b[sensor_idx].unsqueeze(0)).squeeze(0)
@@ -685,7 +700,7 @@ class WarpSdfTactileSensor(SensorBase):
                     f"Got {len(per)} vs {self._num_sensors}."
                 )
             return list(per)
-        base = getattr(self.cfg, "patch_offset_quat_b", (1.0, 0.0, 0.0, 0.0))
+        base = getattr(self.cfg, "patch_offset_quat_b", (0.0, 0.0, 0.0, 1.0))
         base_tuple: tuple[float, float, float, float] = (
             float(base[0]),
             float(base[1]),

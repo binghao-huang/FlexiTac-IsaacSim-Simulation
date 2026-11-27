@@ -38,8 +38,14 @@ parser.add_argument("--steps_per_frame", type=int, default=3)
 parser.add_argument("--max_steps", type=int, default=-1)
 parser.add_argument("--tactile_scale", type=int, default=8)
 
+parser.add_argument("--headless", action="store_true", help="Run without the Isaac Sim window")
+parser.add_argument("--enable_cameras", action="store_true", help="Render the scene camera (RGB)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+# Isaac Lab 3.0 runs headless unless a visualizer is named; keep the Isaac Sim window as the default
+if not args.headless and not getattr(args, "visualizer", None):
+    args.visualizer = "kit"
+args.enable_cameras = bool(args.enable_cameras)
 
 app_launcher = AppLauncher(args)
 simulation_app = app_launcher.app
@@ -148,12 +154,6 @@ def main():
         enable_camera=bool(getattr(args, "enable_cameras", False)),
     )
 
-    if not cfg.headless:
-        try:
-            from isaacsim.core.utils.viewports import set_camera_view
-            set_camera_view(list(cfg.camera_eye), list(cfg.camera_target))
-        except Exception as e:
-            print(f"[WARN] Failed to set viewport camera view: {e}")
 
     env = AlohaTactileEnv(cfg, simulation_app=simulation_app)
     env.reset()

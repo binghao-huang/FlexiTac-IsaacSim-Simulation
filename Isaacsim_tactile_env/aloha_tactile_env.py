@@ -10,8 +10,15 @@ import os
 import gymnasium
 import numpy as np
 import torch
-from utils.utlis_misc import _parse_elastomer_origins, _infer_arm, _infer_finger, _sensor_slot
-from utils.utils import _xyzw_to_wxyz, _look_at_quat, _resolve_joint_ids
+from utils.utlis_misc import (
+    _clear_previous_conversion,
+    _infer_arm,
+    _infer_finger,
+    _parse_elastomer_origins,
+    _sanitize_urdf_names,
+    _sensor_slot,
+)
+from utils.utils import _look_at_quat_xyzw, _resolve_joint_ids
 from aloha_tactile_cfg import AlohaTactileEnvCfg, DATASET_JOINT_ORDER, TrackInfo
 
 
@@ -24,7 +31,7 @@ class AlohaTactileEnv(gymnasium.Env):
         tactile:     (4, num_rows, num_cols) force grids
         joint_pos:   (16,) joint positions in dataset order
         joint_vel:   (16,) joint velocities in dataset order
-        plug_pose:   (7,) pos + quat_wxyz (zeros if disabled)
+        plug_pose:   (7,) pos + quat_wxyz (zeros if disabled; wxyz kept for older recordings)
         socket_pose: (7,) pos + quat_wxyz (zeros if disabled)
         rgb:         (H, W, 3) uint8 (if enable_camera)
 
@@ -41,11 +48,8 @@ class AlohaTactileEnv(gymnasium.Env):
         self._step_count = 0
 
         # Deferred imports (require SimulationApp)
-        import isaacsim.core.utils.prims as prim_utils
-        from isaacsim.core.api.simulation_context import SimulationContext
-        from isaacsim.core.utils.extensions import enable_extension
-
         import isaaclab.sim as sim_utils
+        from isaaclab.sim import SimulationCfg, SimulationContext
         import isaaclab.utils.math as math_utils
         from isaaclab.actuators import ImplicitActuatorCfg
         from isaaclab.assets import Articulation, RigidObject
@@ -55,13 +59,11 @@ class AlohaTactileEnv(gymnasium.Env):
         from isaaclab.sim.converters import UrdfConverterCfg
         from isaaclab.sim.schemas import activate_contact_sensors
 
-        self._prim_utils = prim_utils
+        prim_utils = None  # Isaac Lab 3.0: stage queries go through isaaclab.sim (sim_utils)
         self._sim_utils = sim_utils
         self._math_utils = math_utils
 
-        enable_extension("isaacsim.asset.importer.urdf")
-
-        self._init_sim(SimulationContext, cfg)
+        self._init_sim(SimulationContext, SimulationCfg, cfg)
         self._spawn_basic_world(sim_utils)
 
         # Camera
@@ -132,7 +134,7 @@ class AlohaTactileEnv(gymnasium.Env):
         action = np.asarray(action, dtype=np.float32).reshape(16)
         action_t = torch.tensor(action, dtype=torch.float32, device=self._device)
 
-        self._robot.set_joint_position_target(action_t, joint_ids=self._dataset_joint_ids)
+        self._robot.set_joint_position_target_index(target=action_t.unsqueeze(0), joint_ids=self._dataset_joint_ids)
         self._robot.write_data_to_sim()
 
         render = not self._cfg.headless or self._camera is not None
@@ -162,15 +164,16 @@ class AlohaTactileEnv(gymnasium.Env):
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
 
-        self._robot.write_joint_state_to_sim(
-            self._robot.data.default_joint_pos.clone(),
-            self._robot.data.default_joint_vel.clone(),
+        self._robot.write_joint_state_to_sim_index(
+            position=_torch(self._robot.data.default_joint_pos).clone(),
+            velocity=_torch(self._robot.data.default_joint_vel).clone(),
         )
         self._robot.reset()
 
         for obj in (self._plug_obj, self._socket_obj):
             if obj:
-                obj.write_root_state_to_sim(obj.data.default_root_state)
+                obj.write_root_link_pose_to_sim_index(root_pose=_torch(obj.data.default_root_pose).clone())
+                obj.write_root_com_velocity_to_sim_index(root_velocity=torch.zeros((1, 6), device=self._device))
                 obj.reset()
 
         render = not self._cfg.headless or self._camera is not None
@@ -208,8 +211,8 @@ class AlohaTactileEnv(gymnasium.Env):
                 tactile[self._sensor_slot_order[i]] = forces.reshape(cfg.num_rows, cfg.num_cols)
 
         ids = self._dataset_joint_ids
-        joint_pos = self._robot.data.joint_pos[0, ids].detach().cpu().numpy().astype(np.float32)
-        joint_vel = self._robot.data.joint_vel[0, ids].detach().cpu().numpy().astype(np.float32)
+        joint_pos = _torch(self._robot.data.joint_pos)[0, ids].detach().cpu().numpy().astype(np.float32)
+        joint_vel = _torch(self._robot.data.joint_vel)[0, ids].detach().cpu().numpy().astype(np.float32)
 
         obs = {
             "tactile": tactile,
@@ -221,10 +224,12 @@ class AlohaTactileEnv(gymnasium.Env):
 
         if self._camera:
             try:
-                rgb = self._camera.data.output["rgb"][0, :, :, :3].detach().cpu().numpy().astype(np.uint8)
+                rgb = _torch(self._camera.data.output["rgb"])[0, :, :, :3].detach().cpu().numpy().astype(np.uint8)
                 obs["rgb"] = rgb
             except Exception:
                 obs["rgb"] = np.zeros((cfg.camera_height, cfg.camera_width, 3), dtype=np.uint8)
+            if "distance_to_image_plane" in cfg.camera_data_types:
+                obs["depth"] = _torch(self._camera.data.output["distance_to_image_plane"])[0, :, :, 0].detach().cpu().numpy()
 
         return obs
 
@@ -247,54 +252,11 @@ class AlohaTactileEnv(gymnasium.Env):
             sensor.set_target_pose(pos, quat)
 
     def _setup_dynamic_tracking(self):
-        """Build map: target mesh prim path -> TrackInfo (best-effort)."""
-        math_utils = self._math_utils
+        """Build map: target mesh prim path -> TrackInfo, following the plug's or socket's RigidObject."""
         sim_utils = self._sim_utils
         UsdPhysics = self._UsdPhysics
 
-        # Try to import RigidPrim (API name varies)
-        RigidPrim = None
-        for mod in ("omni.isaac.core.prims", "isaacsim.core.prims"):
-            try:
-                RigidPrim = __import__(mod, fromlist=["RigidPrim"]).RigidPrim
-                break
-            except ImportError:
-                continue
-
         self._dynamic_track_map = {}
-        if RigidPrim is None:
-            return
-
-        def make_rigid_prim(path: str):
-            """Try common ctor signatures; return constructed RigidPrim or raise last error."""
-            candidates = (
-                ((), {}),                         # RigidPrim(path) handled outside
-                ((), {"prim_path": path}),
-                ((), {"path": path}),             # occasionally seen, harmless if wrong
-                ((), {"name": path.replace("/", "_")}),
-            )
-
-            # First: many versions accept positional path
-            try:
-                return RigidPrim(path)
-            except TypeError:
-                pass
-
-            last_err = None
-            for _, kwargs in candidates:
-                try:
-                    # Some candidates above don't include prim_path; add it when needed
-                    if "prim_path" not in kwargs and "path" not in kwargs:
-                        continue
-                    return RigidPrim(**kwargs)
-                except TypeError as e:
-                    last_err = e
-                    continue
-
-            # Fallback (most common keyword)
-            if last_err is not None:
-                return RigidPrim(prim_path=path)
-            return RigidPrim(prim_path=path)
 
         def to_t(x):
             return torch.tensor(x, device=self._device, dtype=torch.float32)
@@ -320,33 +282,28 @@ class AlohaTactileEnv(gymnasium.Env):
 
             rb_path = rb_prim.GetPath().pathString
 
-            # Single best-effort try/except per query_path
+            # the RigidObject (plug or socket) whose body this mesh rides on
+            obj = None
+            for cand in (self._plug_obj, self._socket_obj):
+                if cand is not None and rb_path.startswith(cand.cfg.prim_path):
+                    obj = cand
+            if obj is None:
+                continue
+
             try:
-                rp = make_rigid_prim(rb_path)
-                if hasattr(rp, "initialize"):
-                    rp.initialize()
-
-                p_m, q_m = sim_utils.resolve_prim_pose(prim)
-                p_b, q_b = sim_utils.resolve_prim_pose(rb_prim)
-
-                q_b_inv = math_utils.quat_inv(to_t(q_b))
-                p_rel = math_utils.quat_apply(q_b_inv, to_t(p_m) - to_t(p_b))
-                q_rel = math_utils.quat_mul(q_b_inv, to_t(q_m))
-
+                # mesh pose relative to its rigid body, quaternion xyzw
+                p_rel, q_rel = sim_utils.resolve_prim_pose(prim, ref_prim=rb_prim)
                 self._dynamic_track_map[query_path] = TrackInfo(
-                    rp=rp, p_rel=p_rel, q_rel=q_rel, rb_path=rb_path
+                    rp=obj, p_rel=to_t(p_rel), q_rel=to_t(q_rel), rb_path=rb_path
                 )
-
             except Exception as e:
                 print(f"[WARN] Dynamic tracking init failed for {rb_path}: {e}", flush=True)
 
 
     def _tracked_target_pose(self, info: TrackInfo):
-        """Return (pos, quat) numpy for the tracked target pose. Raises on failure."""
-        pos_b, quat_b = _rigid_prim_world_pose(info.rp)
-
-        pos_b_t = torch.tensor(pos_b, device=self._device, dtype=torch.float32)
-        quat_b_t = torch.tensor(quat_b, device=self._device, dtype=torch.float32)
+        """Return (pos, quat xyzw) numpy for the tracked target pose. Raises on failure."""
+        pos_b_t = _torch(info.rp.data.root_link_pos_w)[0].to(torch.float32)
+        quat_b_t = _torch(info.rp.data.root_link_quat_w)[0].to(torch.float32)
 
         pos_t = pos_b_t + self._math_utils.quat_apply(quat_b_t, info.p_rel)
         quat_t = self._math_utils.quat_mul(quat_b_t, info.q_rel)
@@ -363,15 +320,15 @@ class AlohaTactileEnv(gymnasium.Env):
         except ImportError:
             np.save(os.path.join(self._render_output_dir, f"frame_{step:06d}.npy"), rgb)
 
-    def _init_sim(self, SimulationContext, cfg: AlohaTactileEnvCfg) -> None:
+    def _init_sim(self, SimulationContext, SimulationCfg, cfg: AlohaTactileEnvCfg) -> None:
         """Create simulation context and cache device."""
-        self._sim = SimulationContext(
-            physics_dt=cfg.physics_dt,
-            rendering_dt=cfg.physics_dt,
-            backend="torch",
-            device=cfg.device,
-        )
+        self._sim = SimulationContext(SimulationCfg(dt=cfg.physics_dt, render_interval=1, device=cfg.device))
         self._device = cfg.device
+        if not cfg.headless:
+            try:  # aim the Isaac Sim window at the table
+                self._sim.set_camera_view(tuple(cfg.camera_eye), tuple(cfg.camera_target))
+            except Exception as e:
+                print(f"[WARN] Failed to set viewport camera view: {e}", flush=True)
 
 
     def _spawn_basic_world(self, sim_utils) -> None:
@@ -389,7 +346,7 @@ class AlohaTactileEnv(gymnasium.Env):
                 ),
             ),
             translation=(0.0, 0.0, -0.05),
-            orientation=(1.0, 0.0, 0.0, 0.0),
+            orientation=(0.0, 0.0, 0.0, 1.0),
         )
 
         # Dome light
@@ -408,20 +365,18 @@ class AlohaTactileEnv(gymnasium.Env):
             return
 
         # Deferred (camera modules rely on Isaac)
-        from isaacsim.core.utils.viewports import set_camera_view
         from isaaclab.sensors.camera import Camera, CameraCfg
 
-        set_camera_view(list(cfg.camera_eye), list(cfg.camera_target))
-        cam_rot = _look_at_quat(cfg.camera_eye, cfg.camera_target)
+        cam_rot = _look_at_quat_xyzw(cfg.camera_eye, cfg.camera_target)
 
         self._camera = Camera(CameraCfg(
             prim_path=cfg.camera_prim_path,
             update_period=0.0,
             height=cfg.camera_height,
             width=cfg.camera_width,
-            data_types=["rgb"],
+            data_types=list(cfg.camera_data_types),
             spawn=sim_utils.PinholeCameraCfg(
-                focal_length=24.0,
+                focal_length=cfg.camera_focal_length,
                 focus_distance=400.0,
                 horizontal_aperture=20.955,
                 clipping_range=(0.1, 1.0e5),
@@ -460,7 +415,9 @@ class AlohaTactileEnv(gymnasium.Env):
             if not os.path.isfile(urdf_path):
                 return None
             pos = tuple(float(v) for v in pose[:3])
-            rot = _xyzw_to_wxyz(pose[3:7])
+            rot = tuple(float(v) for v in pose[3:7])  # xyzw, as Isaac Lab 3.0 expects
+            if cfg.force_objects_urdf_conversion:
+                _clear_previous_conversion(objs_out_dir, os.path.splitext(os.path.basename(urdf_path))[0])
             return RigidObject(RigidObjectCfg(
                 prim_path=prim_path,
                 spawn=sim_utils.UrdfFileCfg(
@@ -471,7 +428,11 @@ class AlohaTactileEnv(gymnasium.Env):
                     link_density=1000.0,
                     usd_dir=objs_out_dir,
                     force_usd_conversion=cfg.force_objects_urdf_conversion,
-                    collider_type=collider_type,
+                    # Isaac Sim 6's importer applies collision_type only to colliders made from the visuals
+                    # (the plug's and socket's visual and collision meshes are the same); otherwise every
+                    # collider is one convex hull, which fills the socket's hole
+                    collision_from_visuals=True,
+                    collision_type=_COLLISION_TYPES.get(collider_type, collider_type),
                     activate_contact_sensors=False,
                 ),
                 init_state=RigidObjectCfg.InitialStateCfg(pos=pos, rot=rot),
@@ -506,6 +467,11 @@ class AlohaTactileEnv(gymnasium.Env):
         out_dir = cfg.usd_output_dir or os.path.join(os.path.dirname(__file__), "output", "aloha_urdf")
         os.makedirs(out_dir, exist_ok=True)
 
+        # Isaac Sim 6's importer would encode names with '/' as USD tokens; keep the Isaac Sim 5 names
+        urdf_path = _sanitize_urdf_names(urdf_path, os.path.join(out_dir, "urdf"))
+        if cfg.force_urdf_conversion:
+            _clear_previous_conversion(out_dir, os.path.splitext(os.path.basename(urdf_path))[0])
+
         robot = Articulation(ArticulationCfg(
             prim_path=cfg.robot_prim_path,
             spawn=sim_utils.UrdfFileCfg(
@@ -522,7 +488,7 @@ class AlohaTactileEnv(gymnasium.Env):
                 force_usd_conversion=cfg.force_urdf_conversion,
                 activate_contact_sensors=True,
             ),
-            init_state=ArticulationCfg.InitialStateCfg(pos=(0, 0, 0), rot=(1, 0, 0, 0)),
+            init_state=ArticulationCfg.InitialStateCfg(pos=(0, 0, 0), rot=(0, 0, 0, 1)),
             actuators={
                 "all": ImplicitActuatorCfg(
                     joint_names_expr=[".*"],
@@ -594,7 +560,11 @@ class AlohaTactileEnv(gymnasium.Env):
 
     def _compute_patch_transform(self, link_path: str, cfg: AlohaTactileEnvCfg, math_utils):
         """Compute patch offset pos/quat in body frame for a given elastomer link."""
-        lp = link_path.lower()
+        # Only the prim's own name counts: Isaac Sim 6 nests links, so an elastomer's path also
+        # contains its finger link's name. A separate elastomer body needs no URDF joint offset.
+        lp = link_path.rstrip("/").rsplit("/", 1)[-1].lower()
+        if "elastomer" in lp:
+            return cfg.patch_offset_pos, cfg.patch_offset_quat
         if "_left_finger_link" in lp:
             side = "left"
         elif "_right_finger_link" in lp:
@@ -712,7 +682,8 @@ def _resolve_mesh_prim(root_path, *, prim_utils, sim_utils):
     """Find the first Mesh prim under *root_path* for SDF queries."""
     from pxr import UsdGeom
 
-    root_prim = prim_utils.get_prim_at_path(str(root_path))
+    stage = sim_utils.get_current_stage()
+    root_prim = stage.GetPrimAtPath(str(root_path))
     if not root_prim or not root_prim.IsValid():
         raise RuntimeError(f"Invalid target mesh prim: {root_path}")
 
@@ -725,7 +696,7 @@ def _resolve_mesh_prim(root_path, *, prim_utils, sim_utils):
         if children:
             query_path = children[0].GetPath().pathString
 
-    query_prim = prim_utils.get_prim_at_path(query_path)
+    query_prim = stage.GetPrimAtPath(query_path)
     if not query_prim or not query_prim.IsValid():
         raise RuntimeError(f"No Mesh prim found under: {root_path}")
     return query_path, query_prim
@@ -756,15 +727,30 @@ def _obj_pose_numpy(obj) -> np.ndarray:
     root_quat = getattr(obj.data, "root_quat_w", None)
     if root_pos is None or root_quat is None:
         return pose
-    pose[:3] = to_numpy(root_pos[0], dtype=np.float32, shape=(3,))
-    pose[3:] = to_numpy(root_quat[0], dtype=np.float32, shape=(4,))
+    pose[:3] = to_numpy(_torch(root_pos)[0], dtype=np.float32, shape=(3,))
+    x, y, z, w = to_numpy(_torch(root_quat)[0], dtype=np.float32, shape=(4,))
+    pose[3:] = (w, x, y, z)  # Isaac Lab 3.0 gives xyzw; recordings keep wxyz
     return pose
 
 
-def _rigid_prim_world_pose(rp):
-    """Get (pos, quat) as numpy from a RigidPrim (handles API variations)."""
-    fn = getattr(rp, "get_world_pose", None) or getattr(rp, "get_world_poses", None)
-    if fn is None:
-        raise AttributeError("RigidPrim has neither get_world_pose nor get_world_poses")
-    pos, quat = fn()
-    return _to_numpy_1d(pos, 3), _to_numpy_1d(quat, 4)
+# Isaac Lab 3.0's URDF importer names its collision simplifications
+_COLLISION_TYPES = {
+    "convex_decomposition": "Convex Decomposition",
+    "convex_hull": "Convex Hull",
+    "bounding_sphere": "Bounding Sphere",
+    "bounding_cube": "Bounding Cube",
+}
+
+
+def _torch(x):
+    """Isaac Lab 3.0 data properties are ProxyArray / warp arrays; return a torch view."""
+    if hasattr(x, "torch"):
+        return x.torch
+    try:
+        import warp as wp
+
+        if isinstance(x, wp.array):
+            return wp.to_torch(x)
+    except ImportError:
+        pass
+    return x

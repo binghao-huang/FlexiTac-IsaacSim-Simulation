@@ -3,6 +3,12 @@ import numpy as np
 def _xyzw_to_wxyz(q):
     return (float(q[3]), float(q[0]), float(q[1]), float(q[2]))
 
+def _look_at_quat_xyzw(eye, target):
+    """Compute the xyzw quaternion (Isaac Lab 3.0) for a camera at *eye* looking at *target* (Z-up world)."""
+    w, x, y, z = _look_at_quat(eye, target)
+    return (x, y, z, w)
+
+
 def _look_at_quat(eye, target):
     """Compute wxyz quaternion for a camera at *eye* looking at *target* (Z-up world)."""
     eye_a, tgt_a = np.asarray(eye, np.float64), np.asarray(target, np.float64)

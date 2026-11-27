@@ -194,7 +194,7 @@ class AlohaArmIKController:
     def get_ee_pos(self) -> np.ndarray:
         """Return current (x, y, z) of the arm EE in world frame."""
         return (
-            self._robot.data.body_pos_w[0, self._ee_body_idx]
+            _torch(self._robot.data.body_pos_w)[0, self._ee_body_idx]
             .detach()
             .cpu()
             .numpy()
@@ -202,14 +202,15 @@ class AlohaArmIKController:
         )
 
     def get_ee_quat(self) -> np.ndarray:
-        """Return current quaternion (w, x, y, z) of the arm EE in world frame."""
-        return (
-            self._robot.data.body_quat_w[0, self._ee_body_idx]
+        """Return current quaternion (w, x, y, z) of the arm EE in world frame (Viser's order)."""
+        x, y, z, w = (
+            _torch(self._robot.data.body_quat_w)[0, self._ee_body_idx]  # Isaac Lab 3.0: xyzw
             .detach()
             .cpu()
             .numpy()
             .astype(np.float64)
         )
+        return np.array([w, x, y, z])
 
     def compute(self, target_pos: np.ndarray, gripper: float) -> np.ndarray:
         """Compute 16-dim joint position targets from (x, y, z) + gripper.
@@ -225,14 +226,14 @@ class AlohaArmIKController:
         target_t = torch.tensor(target_pos, dtype=torch.float32, device=self._device).unsqueeze(0)
 
         # Current EE pose in world frame
-        ee_pos_w = self._robot.data.body_pos_w[:, self._ee_body_idx]  # (1, 3)
-        ee_quat_w = self._robot.data.body_quat_w[:, self._ee_body_idx]  # (1, 4)
+        ee_pos_w = _torch(self._robot.data.body_pos_w)[:, self._ee_body_idx]  # (1, 3)
+        ee_quat_w = _torch(self._robot.data.body_quat_w)[:, self._ee_body_idx]  # (1, 4), xyzw
 
         # Current arm joint positions (6 revolute DOFs)
-        current_arm_pos = self._robot.data.joint_pos[:, self._arm_joint_ids]  # (1, 6)
+        current_arm_pos = _torch(self._robot.data.joint_pos)[:, self._arm_joint_ids]  # (1, 6)
 
         # Jacobian for the arm (world frame)
-        jacobian = self._robot.root_physx_view.get_jacobians()[
+        jacobian = _torch(self._robot.root_view.get_jacobians())[
             :, self._jacobi_body_idx, :, self._jacobi_joint_ids
         ]  # (1, 6, 6)
 
@@ -245,7 +246,7 @@ class AlohaArmIKController:
         )  # (1, 6)
 
         # Build full 16-dim action: start from current joint positions
-        all_joint_pos = self._robot.data.joint_pos[0, self._dataset_joint_ids].clone()
+        all_joint_pos = _torch(self._robot.data.joint_pos)[0, self._dataset_joint_ids].clone()
         action = all_joint_pos.detach().cpu().numpy().astype(np.float32)
 
         # Fill in IK result for arm revolute joints
@@ -265,3 +266,17 @@ class AlohaArmIKController:
 
 # Backwards-compatible alias
 AlohaLeftArmIKController = AlohaArmIKController
+
+
+def _torch(x):
+    """Isaac Lab 3.0 data properties are ProxyArray / warp arrays; return a torch view."""
+    if hasattr(x, "torch"):
+        return x.torch
+    try:
+        import warp as wp
+
+        if isinstance(x, wp.array):
+            return wp.to_torch(x)
+    except ImportError:
+        pass
+    return x
