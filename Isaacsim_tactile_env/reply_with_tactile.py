@@ -38,6 +38,8 @@ parser.add_argument("--steps_per_frame", type=int, default=3)
 parser.add_argument("--max_steps", type=int, default=-1)
 parser.add_argument("--tactile_scale", type=int, default=8)
 
+parser.add_argument("--normal_offset", type=float, default=None,
+                    help="Taxel plane from the pad's mid-plane [m] (default 0.0029; lower = smaller contact patches)")
 parser.add_argument("--headless", action="store_true", help="Run without the Isaac Sim window")
 parser.add_argument("--enable_cameras", action="store_true", help="Render the scene camera (RGB)")
 AppLauncher.add_app_launcher_args(parser)
@@ -152,6 +154,7 @@ def main():
         headless=bool(getattr(args, "headless", True)),
         device=str(getattr(args, "device", "cuda:0")),
         enable_camera=bool(getattr(args, "enable_cameras", False)),
+        **({"normal_offset": args.normal_offset} if args.normal_offset is not None else {}),
     )
 
 

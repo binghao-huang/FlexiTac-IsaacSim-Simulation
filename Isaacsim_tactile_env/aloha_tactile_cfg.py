@@ -55,7 +55,9 @@ class AlohaTactileEnvCfg:
     num_cols: int = 32
     point_distance: float = 0.002
     normal_axis: int = 0
-    normal_offset: float = 0.0036
+    # taxel plane, measured from the pad's mid-plane along its normal [m]. The pad is 3 mm thick, so 0.0015 is its
+    # face; each taxel reads how far the object reaches past this plane. Lower values give smaller contact patches.
+    normal_offset: float = 0.0029
     patch_offset_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
     patch_offset_quat: tuple[float, float, float, float] = (0.0, 0.0, -0.7071068, 0.7071068)  # xyzw
     stiffness: float = 5_000.0

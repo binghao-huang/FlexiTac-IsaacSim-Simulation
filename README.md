@@ -98,6 +98,10 @@ Launch the tactile replay viewer with a saved dataset episode:
 This opens the Isaac Sim window and a window with the four tactile heatmaps. Add `--headless` to run without the
 Isaac Sim window.
 
+**Tuning the pads.** Each taxel reads how far the object reaches past a plane just in front of the pad's face.
+`--normal_offset` (on both scripts; `AlohaTactileEnvCfg.normal_offset`, default `0.0029` m from the pad's mid-plane,
+1.4 mm in front of its 3 mm face) sets that plane: lower values give smaller contact patches and weaker readings.
+
 ## 🦾 Launch the Interactive Web Interface
 
 Start the Viser-based teleoperation interface:
@@ -128,6 +132,8 @@ http://localhost:8080
 - **Looks:** the new importer reads the plug's and socket's mesh materials, so they show their own colors.
 - **Camera:** `AlohaTactileEnvCfg.camera_data_types` selects what the camera records; add `"distance_to_image_plane"`
   for a depth image in `obs["depth"]`. `camera_focal_length` sets the lens.
+- **Contact patches:** the taxel plane moved from 2.1 mm to 1.4 mm in front of the pad's face (`normal_offset`
+  0.0036 → 0.0029), which narrows the contact patches; all four pads still register during the bundled insertions.
 - **Command line:** `--headless` and `--enable_cameras` work as before. Isaac Lab 3.0's own launcher flags, such as
   `--viz kit` or `--device`, are available too.
 

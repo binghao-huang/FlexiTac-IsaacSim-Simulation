@@ -18,6 +18,8 @@ parser = argparse.ArgumentParser(description="ALOHA bimanual drag control and vi
 parser.add_argument("--port", type=int, default=8080, help="Viser server port")
 parser.add_argument("--save_dir", type=str, default="", help="Directory for saved trajectory .npz files")
 parser.add_argument("--slow_interval", type=int, default=8, help="UI refresh interval for expensive updates")
+parser.add_argument("--normal_offset", type=float, default=None,
+                    help="Taxel plane from the pad's mid-plane [m] (default 0.0029; lower = smaller contact patches)")
 parser.add_argument("--headless", action="store_true", help="Run without the Isaac Sim window")
 parser.add_argument("--enable_cameras", action="store_true", help="Render the scene camera (RGB)")
 AppLauncher.add_app_launcher_args(parser)
@@ -716,6 +718,7 @@ def main():
         headless=bool(getattr(args, "headless", True)),
         device=str(getattr(args, "device", "cuda:0")),
         enable_camera=True,
+        **({"normal_offset": args.normal_offset} if args.normal_offset is not None else {}),
     )
 
 
@@ -725,6 +728,7 @@ def main():
         headless=bool(getattr(args, "headless", True)),
         device=str(getattr(args, "device", "cuda:0")),
         enable_camera=True,
+        **({"normal_offset": args.normal_offset} if args.normal_offset is not None else {}),
     )
 
     handles["state_md"].content = "**Loading Isaac Sim environment...**"
